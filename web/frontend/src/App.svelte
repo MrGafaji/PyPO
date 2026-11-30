@@ -1,25 +1,35 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, tick } from 'svelte'
+  import ElementSidebar from './lib/ElementSidebar.svelte'
+  import RayPlotSelectionDialog from './lib/RayPlotSelectionDialog.svelte'
+  import SystemToolbar from './lib/SystemToolbar.svelte'
   import VectorField from './lib/VectorField.svelte'
+  import type {
+    AddElementKind,
+    ElementCategory,
+    ElementSummary,
+    GroupSummary,
+    TransformCategory,
+  } from './lib/types'
+
+  const frameAxes = ['x', 'y', 'z'] as const
+  const frameProjections = ['xy', 'yz', 'zx', 'yx', 'zy', 'xz'] as const
 
   type QuadricType = 'Parabola' | 'Hyperbola' | 'Ellipse'
-  type AddElementKind = 'plane' | 'quadric' | 'tube' | 'gaussian'
+  type FrameAxis = (typeof frameAxes)[number]
+  type FrameProjection = (typeof frameProjections)[number]
   type ParameterMode = 'focus' | 'manual' | ''
   type GridMode = 'xy' | 'uv' | 'AoE' | ''
-  type ElementCategory = 'reflector' | 'frame'
-  type ElementSummary = {
-    name: string
-    type: string
-    category: ElementCategory
-    raytrace_target?: boolean
-  }
-  type TransformTarget = { name: string; category: ElementCategory }
+  type RemovalDialogTarget = { name: string; groups: GroupSummary[] }
+  type TransformTarget = { name: string; category: TransformCategory }
+  type SnapshotTarget = { name: string; category: TransformCategory }
+  type SnapshotAction = 'take' | 'revert' | 'delete'
   type TransformOperation = 'translation' | 'rotation'
   type TransformMode = 'relative' | 'absolute'
   type PlotTarget =
     | { kind: 'element'; name: string }
-    | { kind: 'frame'; name: string }
-    | { kind: 'system' }
+    | { kind: 'frame'; name: string; project: FrameProjection }
+    | { kind: 'system'; rayFrames: string[] }
 
   const vectorFields = new Set([
     'focus_1',
@@ -76,13 +86,36 @@
           'type' in element &&
           typeof element.type === 'string' &&
           'category' in element &&
-          (element.category === 'reflector' || element.category === 'frame'),
+          (element.category === 'reflector' || element.category === 'frame') &&
+          'snapshots' in element &&
+          isStringArray(element.snapshots),
       )
     )
   }
 
   function isStringArray(value: unknown): value is string[] {
     return Array.isArray(value) && value.every((item: unknown) => typeof item === 'string')
+  }
+
+  function isGroupSummaryArray(value: unknown): value is GroupSummary[] {
+    return (
+      Array.isArray(value) &&
+      value.every(
+        (group) =>
+          typeof group === 'object' &&
+          group !== null &&
+          'name' in group &&
+          typeof group.name === 'string' &&
+          'members' in group &&
+          isStringArray(group.members) &&
+          'snapshots' in group &&
+          isStringArray(group.snapshots),
+      )
+    )
+  }
+
+  function isFrameProjection(value: string): value is FrameProjection {
+    return frameProjections.some((project) => project === value)
   }
 
   async function postJson(endpoint: string, payload: unknown): Promise<unknown> {
@@ -109,7 +142,20 @@
   let framesOpen = $state(true)
   let formOpen = $state(false)
   let rayTraceOpen = $state(false)
+  let focusFinderOpen = $state(false)
+  let findingFocus = $state(false)
+  let focusFinderError = $state('')
   let elements = $state<ElementSummary[]>([])
+  let groups = $state<GroupSummary[]>([])
+  let selectedGroupName = $state<string | null>(null)
+  let groupSelectionActive = $state(false)
+  let selectedGroupMembers = $state<string[]>([])
+  let groupRemovalTarget = $state<GroupSummary | null>(null)
+  let groupRemovalError = $state('')
+  let removingGroup = $state(false)
+  let newGroupName = $state('Group')
+  let groupError = $state('')
+  let creatingGroup = $state(false)
   let elementKind = $state<AddElementKind | ''>('')
   let quadricType = $state<QuadricType | ''>('')
   let parameterMode = $state<ParameterMode>('')
@@ -122,10 +168,19 @@
   let plotError = $state(false)
   let plotUrl = $state('')
   let plotTarget = $state<PlotTarget | null>(null)
+  let framePlotName = $state<string | null>(null)
+  let framePlotAbscissa = $state<FrameAxis>('x')
+  let framePlotOrdinate = $state<FrameAxis>('y')
+  let framePlotError = $state('')
+  let rayPlotSelectionOpen = $state(false)
+  let selectedRayFrames = $state<string[]>([])
+  let rayPlotSelectionError = $state('')
   let addError = $state('')
   let addingElement = $state(false)
   let removalError = $state('')
   let removingElement = $state<string | null>(null)
+  let removalDialogTarget = $state<RemovalDialogTarget | null>(null)
+  let emptyGroupAction = $state<'keep' | 'delete'>('keep')
   let currentSystemName = $state('')
   let savedSystems = $state<string[]>([])
   let unsavedChanges = $state(false)
@@ -139,14 +194,66 @@
   let transformMode = $state<TransformMode>('relative')
   let transformError = $state('')
   let transforming = $state(false)
+  let snapshotTarget = $state<SnapshotTarget | null>(null)
+  let snapshotAction = $state<SnapshotAction>('take')
+  let snapshotName = $state('')
+  let snapshotError = $state('')
+  let snapshotting = $state(false)
   let rayTraceError = $state('')
   let rayTracing = $state(false)
   let formElement = $state<HTMLFormElement>()
   let transformFormElement = $state<HTMLFormElement>()
+  let snapshotFormElement = $state<HTMLFormElement>()
   let rayTraceFormElement = $state<HTMLFormElement>()
+  let focusFinderFormElement = $state<HTMLFormElement>()
   let workspaceCanvas = $state<HTMLElement>()
   const reflectorElements = $derived(elements.filter((element) => element.category === 'reflector'))
   const frameElements = $derived(elements.filter((element) => element.category === 'frame'))
+  const focusFinderFrames = $derived(
+    frameElements.filter((frame) => frame.type === 'Raytrace' || frame.type === 'Frame'),
+  )
+  const propagatedFrames = $derived(frameElements.filter((frame) => frame.type === 'Raytrace'))
+  const selectableReflectors = $derived(
+    reflectorElements.filter((element) => element.raytrace_target !== false),
+  )
+  const snapshotNames = $derived.by(() => {
+    const target = snapshotTarget
+    if (!target) {
+      return []
+    }
+    if (target.category === 'group') {
+      return groups.find((group) => group.name === target.name)?.snapshots ?? []
+    }
+    return (
+      elements.find(
+        (element) => element.name === target.name && element.category === target.category,
+      )?.snapshots ?? []
+    )
+  })
+  const groupsSharingMembers = $derived(
+    groupRemovalTarget
+      ? groupRemovalTarget.members
+          .map((member) => ({
+            member,
+            groups: groups
+              .filter(
+                (group) =>
+                  group.name !== groupRemovalTarget?.name && group.members.includes(member),
+              )
+              .map((group) => group.name),
+          }))
+          .filter((entry) => entry.groups.length)
+      : [],
+  )
+  const groupsThatWouldBeEmpty = $derived(
+    removalDialogTarget
+      ? removalDialogTarget.groups.filter(
+          (group) =>
+            group.members.length === 1 &&
+            group.members[0] === removalDialogTarget?.name,
+        )
+      : [],
+  )
   const rayTraceTargets = $derived(
     reflectorElements.filter((element) => element.raytrace_target !== false),
   )
@@ -156,6 +263,7 @@
 
   onMount(() => {
     void loadElements()
+    void loadGroups()
     void refreshSavedSystems()
 
     const closeMenusOnOutsideClick = (event: MouseEvent) => {
@@ -164,7 +272,9 @@
         return
       }
       document
-        .querySelectorAll<HTMLDetailsElement>('.add-menu[open], .element-menu[open]')
+        .querySelectorAll<HTMLDetailsElement>(
+          '.add-menu[open], .element-menu[open], .group-menu[open], .analysis-menu[open], .propagation-menu[open], .plot-system-menu[open]',
+        )
         .forEach((menu) => {
           if (!menu.contains(target)) {
             menu.open = false
@@ -208,7 +318,6 @@
       if (!response.ok) {
         throw new Error(`PyPO server returned HTTP ${response.status}`)
       }
-
       const data: unknown = await response.json()
       if (
         typeof data !== 'object' ||
@@ -225,6 +334,190 @@
       }
     } catch (error) {
       console.error('Unable to load PyPO elements:', error)
+    }
+  }
+
+  async function loadGroups() {
+    try {
+      const response = await fetch('/api/groups')
+      if (!response.ok) {
+        throw new Error(`PyPO server returned HTTP ${response.status}`)
+      }
+
+      const data: unknown = await response.json()
+      if (
+        typeof data !== 'object' ||
+        data === null ||
+        !('groups' in data) ||
+        !isGroupSummaryArray(data.groups)
+      ) {
+        throw new Error('PyPO server returned an invalid groups response')
+      }
+
+      groups = data.groups
+      if (selectedGroupName && !groups.some((group) => group.name === selectedGroupName)) {
+        selectedGroupName = null
+      }
+    } catch (error) {
+      groupError = error instanceof Error ? error.message : 'Unable to load groups.'
+      console.error('Unable to load PyPO groups:', error)
+    }
+  }
+
+  function toggleGroupSelection() {
+    if (creatingGroup) {
+      return
+    }
+    selectedGroupName = null
+    groupError = ''
+    newGroupName = 'Group'
+    selectedGroupMembers = []
+    groupSelectionActive = true
+  }
+
+  function cancelGroupSelection() {
+    if (creatingGroup) {
+      return
+    }
+    groupSelectionActive = false
+    selectedGroupMembers = []
+    groupError = ''
+  }
+
+  function selectGroup(name: string) {
+    if (groupSelectionActive) {
+      cancelGroupSelection()
+    }
+    selectedGroupName = selectedGroupName === name ? null : name
+    groupError = ''
+  }
+
+  function openGroupRemoval(group: GroupSummary, event: MouseEvent) {
+    event.currentTarget instanceof HTMLElement &&
+      event.currentTarget.closest('details')?.removeAttribute('open')
+    groupRemovalTarget = group
+    groupRemovalError = ''
+  }
+
+  function closeGroupRemoval() {
+    if (removingGroup) {
+      return
+    }
+    groupRemovalTarget = null
+    groupRemovalError = ''
+  }
+
+  function toggleGroupMember(name: string) {
+    selectedGroupMembers = selectedGroupMembers.includes(name)
+      ? selectedGroupMembers.filter((member) => member !== name)
+      : [...selectedGroupMembers, name]
+  }
+
+  async function createGroup(event: SubmitEvent) {
+    event.preventDefault()
+    groupError = ''
+    if (!selectedGroupMembers.length) {
+      groupError = 'Select at least one reflector for the group.'
+      return
+    }
+
+    creatingGroup = true
+    try {
+      const data = await postJson('/api/groups', {
+        name: newGroupName,
+        members: selectedGroupMembers,
+      })
+      if (
+        typeof data !== 'object' ||
+        data === null ||
+        !('groups' in data) ||
+        !isGroupSummaryArray(data.groups) ||
+        !('created' in data) ||
+        typeof data.created !== 'string'
+      ) {
+        throw new Error('PyPO server returned an invalid group response')
+      }
+
+      groups = data.groups
+      selectedGroupName = data.created
+      selectedGroupMembers = []
+      groupSelectionActive = false
+      unsavedChanges = true
+    } catch (error) {
+      groupError = error instanceof Error ? error.message : 'Unable to create the group.'
+    } finally {
+      creatingGroup = false
+    }
+  }
+
+  async function confirmGroupRemoval(removeMembers: boolean) {
+    const target = groupRemovalTarget
+    if (!target || removingGroup) {
+      return
+    }
+
+    removingGroup = true
+    groupRemovalError = ''
+    try {
+      const data = await postJson('/api/groups/remove', {
+        name: target.name,
+        remove_members: removeMembers,
+      })
+      if (
+        typeof data !== 'object' ||
+        data === null ||
+        !('groups' in data) ||
+        !isGroupSummaryArray(data.groups) ||
+        !('elements' in data) ||
+        !isElementSummaryArray(data.elements)
+      ) {
+        throw new Error('PyPO server returned an invalid group removal response')
+      }
+
+      groups = data.groups
+      elements = data.elements
+      if (selectedGroupName && !groups.some((group) => group.name === selectedGroupName)) {
+        selectedGroupName = null
+      }
+      if (
+        transformTarget?.name === target.name &&
+        transformTarget.category === 'group'
+      ) {
+        transformTarget = null
+        transformError = ''
+      } else if (
+        removeMembers &&
+        transformTarget?.category === 'reflector' &&
+        target.members.includes(transformTarget.name)
+      ) {
+        transformTarget = null
+        transformError = ''
+      }
+      unsavedChanges = true
+      groupRemovalTarget = null
+
+      const activePlot = plotTarget
+      const removedActivePlot =
+        removeMembers &&
+        activePlot?.kind === 'element' &&
+        target.members.includes(activePlot.name)
+      const emptySystemPlot =
+        activePlot?.kind === 'system' &&
+        !elements.some((element) => element.category === 'reflector')
+      if (removedActivePlot || emptySystemPlot) {
+        plotRequestId += 1
+        plotTarget = null
+        plotUrl = ''
+        plotStatus = ''
+        plotError = false
+      } else if (activePlot) {
+        void requestPlot(activePlot)
+      }
+    } catch (error) {
+      groupRemovalError =
+        error instanceof Error ? error.message : 'Unable to remove the group.'
+    } finally {
+      removingGroup = false
     }
   }
 
@@ -282,16 +575,91 @@
     void requestPlot(target)
   }
 
-  function showFramePlot(name: string) {
-    const target: PlotTarget = { kind: 'frame', name }
+  function openFramePlotForm(name: string, event: MouseEvent) {
+    event.currentTarget instanceof HTMLElement &&
+      event.currentTarget.closest('details')?.removeAttribute('open')
+    framePlotName = name
+    framePlotAbscissa = 'x'
+    framePlotOrdinate = 'y'
+    framePlotError = ''
+  }
+
+  function closeFramePlotForm() {
+    framePlotName = null
+    framePlotError = ''
+  }
+
+  function submitFramePlot(event: SubmitEvent) {
+    event.preventDefault()
+    if (!framePlotName) {
+      return
+    }
+
+    const project = `${framePlotAbscissa}${framePlotOrdinate}`
+    if (!isFrameProjection(project)) {
+      framePlotError = 'Choose different axes for the frame plot.'
+      return
+    }
+
+    const name = framePlotName
+    framePlotName = null
+    framePlotError = ''
+    showFramePlot(name, project)
+  }
+
+  function showFramePlot(name: string, project: FrameProjection) {
+    const target: PlotTarget = { kind: 'frame', name, project }
     plotTarget = target
     void requestPlot(target)
   }
 
-  function showSystemPlot() {
-    const target: PlotTarget = { kind: 'system' }
+  function showSystemPlot(rayFrames: string[] = [], event?: MouseEvent) {
+    event?.currentTarget instanceof HTMLElement &&
+      event.currentTarget.closest('details')?.removeAttribute('open')
+    const target: PlotTarget = { kind: 'system', rayFrames }
     plotTarget = target
     void requestPlot(target)
+  }
+
+  function openRayPlotSelection(event: MouseEvent) {
+    event.currentTarget instanceof HTMLElement &&
+      event.currentTarget.closest('details')?.removeAttribute('open')
+    const availableFrames = propagatedFrames.map((frame) => frame.name)
+    selectedRayFrames = selectedRayFrames.length
+      ? selectedRayFrames.filter((name) => availableFrames.includes(name))
+      : availableFrames
+    rayPlotSelectionError = ''
+    rayPlotSelectionOpen = true
+  }
+
+  function setAllRayFramesSelected(selected: boolean) {
+    selectedRayFrames = selected ? propagatedFrames.map((frame) => frame.name) : []
+  }
+
+  function setRayFrameSelected(name: string, selected: boolean) {
+    selectedRayFrames = selected
+      ? [...selectedRayFrames.filter((frameName) => frameName !== name), name]
+      : selectedRayFrames.filter((frameName) => frameName !== name)
+  }
+
+  function closeRayPlotSelection() {
+    rayPlotSelectionOpen = false
+    rayPlotSelectionError = ''
+  }
+
+  function submitRayPlotSelection(event: SubmitEvent) {
+    event.preventDefault()
+    const rayFrames = propagatedFrames
+      .filter((frame) => selectedRayFrames.includes(frame.name))
+      .map((frame) => frame.name)
+    if (!rayFrames.length) {
+      rayPlotSelectionError =
+        'Select at least one propagated frame, or cancel to plot reflectors only.'
+      return
+    }
+
+    closeRayPlotSelection()
+    showSystemPlot(rayFrames)
   }
 
   async function requestPlot(target: PlotTarget, keepExisting = false) {
@@ -302,7 +670,12 @@
         : target.kind === 'frame'
           ? '/api/frames/plot'
           : '/api/elements/plot'
-    const label = target.kind === 'system' ? 'the system' : target.name
+    const label =
+      target.kind === 'system'
+        ? 'the system'
+        : target.kind === 'frame'
+          ? `${target.name} (${target.project})`
+          : target.name
     plotStatus = keepExisting
       ? 'Resizing the interactive plot…'
       : `Loading interactive plot for ${label}…`
@@ -313,8 +686,10 @@
 
     try {
       const data = await postJson(endpoint, {
-          ...(target.kind !== 'system' ? { name: target.name } : {}),
-          size: getPlotSize(),
+        ...(target.kind !== 'system' ? { name: target.name } : {}),
+        ...(target.kind === 'frame' ? { project: target.project } : {}),
+        ...(target.kind === 'system' ? { ray_frames: target.rayFrames } : {}),
+        size: getPlotSize(),
       })
       if (typeof data !== 'object' || data === null || !('url' in data) || typeof data.url !== 'string') {
         throw new Error('PyPO server returned an invalid plot response')
@@ -339,7 +714,7 @@
     }
   }
 
-  async function removeElement(
+  function removeElement(
     name: string,
     category: ElementCategory,
     event: MouseEvent,
@@ -349,14 +724,63 @@
     if (removingElement) {
       return
     }
+    removalError = ''
+
+    const affectedGroups =
+      category === 'reflector'
+        ? groups.filter((group) => group.members.includes(name))
+        : []
+    if (affectedGroups.length) {
+      removalDialogTarget = { name, groups: affectedGroups }
+      emptyGroupAction = 'keep'
+      return
+    }
+
     if (!window.confirm(`Remove ${category} "${name}" from the system?`)) {
       return
     }
 
+    void performRemoval(name, category, [])
+  }
+
+  function closeRemovalDialog() {
+    if (removingElement) {
+      return
+    }
+    removalDialogTarget = null
+    removalError = ''
+  }
+
+  function confirmGroupedRemoval(event: SubmitEvent) {
+    event.preventDefault()
+    const target = removalDialogTarget
+    if (!target || removingElement) {
+      return
+    }
+
+    const emptyGroups = target.groups
+      .filter((group) => group.members.length === 1 && group.members[0] === target.name)
+      .map((group) => group.name)
+    void performRemoval(
+      target.name,
+      'reflector',
+      emptyGroupAction === 'delete' ? emptyGroups : [],
+    )
+  }
+
+  async function performRemoval(
+    name: string,
+    category: ElementCategory,
+    deleteEmptyGroups: string[],
+  ) {
     removingElement = `${category}:${name}`
     removalError = ''
     try {
-      const data = await postJson('/api/elements/remove', { name, category })
+      const data = await postJson('/api/elements/remove', {
+        name,
+        category,
+        delete_empty_groups: deleteEmptyGroups,
+      })
       if (
         typeof data !== 'object' ||
         data === null ||
@@ -367,6 +791,10 @@
       }
 
       elements = data.elements
+      removalDialogTarget = null
+      if (category === 'reflector') {
+        await loadGroups()
+      }
       unsavedChanges = true
       if (transformTarget?.name === name && transformTarget.category === category) {
         transformTarget = null
@@ -389,8 +817,10 @@
       } else if (activePlot) {
         void requestPlot(activePlot)
       }
+      return true
     } catch (error) {
       removalError = error instanceof Error ? error.message : 'Unable to remove the element.'
+      return false
     } finally {
       removingElement = null
     }
@@ -485,6 +915,10 @@
       savedSystems = data.systems
       currentSystemName = data.current
       unsavedChanges = false
+      selectedGroupName = null
+      groupSelectionActive = false
+      selectedGroupMembers = []
+      await loadGroups()
       reflectorsOpen = true
       framesOpen = true
       plotTarget = null
@@ -509,7 +943,7 @@
 
   function openTransformForm(
     name: string,
-    category: ElementCategory,
+    category: TransformCategory,
     event: MouseEvent,
   ) {
     event.currentTarget instanceof HTMLElement &&
@@ -530,6 +964,86 @@
     transformError = ''
   }
 
+  function openSnapshotForm(
+    name: string,
+    category: TransformCategory,
+    event: MouseEvent,
+  ) {
+    event.currentTarget instanceof HTMLElement &&
+      event.currentTarget.closest('details')?.removeAttribute('open')
+    formOpen = false
+    rayTraceOpen = false
+    transformTarget = null
+    snapshotTarget = { name, category }
+    snapshotAction = 'take'
+    snapshotName = ''
+    snapshotError = ''
+  }
+
+  function closeSnapshotForm() {
+    if (snapshotting) {
+      return
+    }
+    snapshotTarget = null
+    snapshotError = ''
+  }
+
+  async function applySnapshot(event: SubmitEvent) {
+    event.preventDefault()
+    snapshotError = ''
+    if (!snapshotTarget || !snapshotFormElement) {
+      snapshotError = 'Select a reflector, frame, or group to snapshot.'
+      return
+    }
+
+    snapshotting = true
+    const previousPlotTarget = plotTarget
+    try {
+      const formData = new FormData(snapshotFormElement)
+      const selectedSnapshot = formData.get('snapshot_name')
+      if (typeof selectedSnapshot !== 'string' || !selectedSnapshot.trim()) {
+        throw new Error('Select or enter a snapshot name.')
+      }
+
+      const data = await postJson('/api/snapshots', {
+        name: snapshotTarget.name,
+        category: snapshotTarget.category,
+        action: snapshotAction,
+        snapshot_name: selectedSnapshot.trim(),
+      })
+      if (
+        typeof data !== 'object' ||
+        data === null ||
+        !('elements' in data) ||
+        !isElementSummaryArray(data.elements) ||
+        !('groups' in data) ||
+        !isGroupSummaryArray(data.groups)
+      ) {
+        throw new Error('PyPO server returned an invalid snapshot response')
+      }
+
+      elements = data.elements
+      groups = data.groups
+      unsavedChanges = true
+      snapshotTarget = null
+      snapshotError = ''
+      if (snapshotAction === 'revert') {
+        if (previousPlotTarget) {
+          await tick()
+          void requestPlot(previousPlotTarget)
+        } else {
+          plotUrl = ''
+          plotStatus = ''
+          plotError = false
+        }
+      }
+    } catch (error) {
+      snapshotError = error instanceof Error ? error.message : 'Unable to update the snapshot.'
+    } finally {
+      snapshotting = false
+    }
+  }
+
   function openRayTraceForm(event: MouseEvent) {
     event.currentTarget instanceof HTMLElement &&
       event.currentTarget.closest('details')?.removeAttribute('open')
@@ -545,6 +1059,84 @@
     }
     rayTraceOpen = false
     rayTraceError = ''
+  }
+
+  function openFocusFinder(event: MouseEvent) {
+    event.currentTarget instanceof HTMLElement &&
+      event.currentTarget.closest('details')?.removeAttribute('open')
+    formOpen = false
+    rayTraceOpen = false
+    transformTarget = null
+    snapshotTarget = null
+    focusFinderError = ''
+    focusFinderOpen = true
+  }
+
+  function closeFocusFinder() {
+    if (findingFocus) {
+      return
+    }
+    focusFinderOpen = false
+    focusFinderError = ''
+  }
+
+  async function findFrameFocus(event: SubmitEvent) {
+    event.preventDefault()
+    focusFinderError = ''
+    if (!focusFinderFormElement) {
+      focusFinderError = 'Open the focus finder before submitting.'
+      return
+    }
+
+    const formData = new FormData(focusFinderFormElement)
+    const frame = formData.get('frame')
+    if (typeof frame !== 'string' || !frame.trim()) {
+      focusFinderError = 'Select a raytrace frame.'
+      return
+    }
+
+    findingFocus = true
+    const previousPlotTarget = plotTarget
+    try {
+      const data = await postJson('/api/analysis/focus', { frame })
+      if (
+        typeof data !== 'object' ||
+        data === null ||
+        !('elements' in data) ||
+        !isElementSummaryArray(data.elements) ||
+        !('focus_plane' in data) ||
+        typeof data.focus_plane !== 'string' ||
+        !('focus_frame' in data) ||
+        typeof data.focus_frame !== 'string' ||
+        !('position' in data) ||
+        !Array.isArray(data.position) ||
+        data.position.length !== 3 ||
+        !data.position.every(
+          (coordinate) => typeof coordinate === 'number' && Number.isFinite(coordinate),
+        )
+      ) {
+        throw new Error('PyPO server returned an invalid focus-finder response')
+      }
+
+      elements = data.elements
+      reflectorsOpen = true
+      framesOpen = true
+      unsavedChanges = true
+      focusFinderOpen = false
+      focusFinderError = ''
+      if (previousPlotTarget) {
+        await tick()
+        void requestPlot(previousPlotTarget)
+      } else {
+        plotUrl = ''
+        plotStatus = ''
+        plotError = false
+      }
+    } catch (error) {
+      focusFinderError = error instanceof Error ? error.message : 'Unable to find the frame focus.'
+    } finally {
+      findingFocus = false
+    }
   }
 
   async function propagateRays(event: SubmitEvent) {
@@ -634,7 +1226,7 @@
     event.preventDefault()
     transformError = ''
     if (!transformTarget || !transformFormElement) {
-      transformError = 'Select an element or frame to transform.'
+      transformError = 'Select an element, frame, or group to transform.'
       return
     }
 
@@ -668,6 +1260,7 @@
       transformTarget = null
       transformError = ''
       if (previousPlotTarget) {
+        await tick()
         void requestPlot(previousPlotTarget)
       } else {
         plotUrl = ''
@@ -843,223 +1436,51 @@
 </svelte:head>
 
 <div class="app-shell">
-  <header class="app-toolbar">
-    <a class="app-brand" href="/" aria-label="PyPO workspace home">
-      <span class="brand-name">PyPO</span>
-      <span class="brand-divider" aria-hidden="true"></span>
-      <span class="brand-section">Workspace</span>
-    </a>
-
-    <div class="system-status">
-      <span class="system-name">{currentSystemName || 'Untitled system'}</span>
-      <span class:unsaved={unsavedChanges} class="save-status" role="status">
-        <span class="status-dot" aria-hidden="true"></span>
-        {unsavedChanges
-          ? 'Unsaved changes'
-          : currentSystemName
-            ? 'All changes saved'
-            : 'Not saved'}
-      </span>
-    </div>
-
-    <nav class="system-actions" aria-label="System actions">
-      <button class="toolbar-button" type="button" onclick={openSaveDialog}>Save</button>
-      <button class="toolbar-button" type="button" onclick={openLoadDialog}>Load</button>
-      <button class="toolbar-button plot-system-button" type="button" onclick={showSystemPlot}>
-        Plot system
-      </button>
-    </nav>
-  </header>
+  <SystemToolbar
+    currentSystemName={currentSystemName}
+    unsavedChanges={unsavedChanges}
+    hasPropagatedFrames={propagatedFrames.length > 0}
+    onSave={openSaveDialog}
+    onLoad={openLoadDialog}
+    onOpenFocusFinder={openFocusFinder}
+    onOpenRayTraceForm={openRayTraceForm}
+    onOpenRayPlotSelection={openRayPlotSelection}
+    onPlotSystem={showSystemPlot}
+  />
 
   <div class="workspace">
-  <aside class="element-pane" aria-label="Element palette">
-    <div class="element-pane-header">
-      <h1>Elements</h1>
-      <details class="add-menu">
-        <summary class="add-button">
-          <span aria-hidden="true">+</span>
-          Add
-        </summary>
-        <div class="add-menu-options">
-          <section aria-label="Reflector types">
-            <h2>Reflector</h2>
-            <button type="button" onclick={(event) => openAddForm('plane', event)}>Plane</button>
-            <button type="button" onclick={(event) => openAddForm('quadric', event)}>Quadric surface</button>
-          </section>
-          <section aria-label="Raytrace frame types">
-            <h2>Raytrace frame</h2>
-            <button type="button" onclick={(event) => openAddForm('tube', event)}>Tube</button>
-            <button type="button" onclick={(event) => openAddForm('gaussian', event)}>Gaussian</button>
-          </section>
-          <section aria-label="Ray tracing">
-            <h2>Ray tracing</h2>
-            <button type="button" onclick={openRayTraceForm}>Propagate rays</button>
-          </section>
-        </div>
-      </details>
-    </div>
-
-    {#if removalError}
-      <p class="form-error element-action-error" role="alert">{removalError}</p>
-    {/if}
-
-    <section class="accordion">
-      <button
-        class="accordion-trigger"
-        aria-expanded={reflectorsOpen}
-        aria-controls="reflector-elements"
-        onclick={() => (reflectorsOpen = !reflectorsOpen)}
-      >
-        <svg
-          class:collapsed={!reflectorsOpen}
-          class="chevron"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" />
-        </svg>
-        <span class="accordion-label">Reflectors</span>
-        <span class="item-count">{reflectorElements.length}</span>
-      </button>
-
-      <div id="reflector-elements" class="accordion-content" role="list" hidden={!reflectorsOpen}>
-        {#each reflectorElements as element (element.name)}
-          <div class="element-widget reflector-widget" role="listitem">
-            <span class="element-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none">
-                <path d="M7 3c7 3 7 15 0 18" stroke="currentColor" stroke-width="1.6" />
-                <path d="M9 5 18 2M10.5 8.5 20 7M11 12h10M10.5 15.5 20 17M9 19l9 3" stroke="currentColor" stroke-width="1.2" />
-              </svg>
-            </span>
-            <span class="element-details">
-              <span class="element-name">{element.name}</span>
-              <span class="element-type">{element.type}</span>
-            </span>
-            <details class="element-menu">
-              <summary aria-label={`Actions for ${element.name}`}>
-                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <circle cx="3" cy="8" r="1.2" />
-                  <circle cx="8" cy="8" r="1.2" />
-                  <circle cx="13" cy="8" r="1.2" />
-                </svg>
-              </summary>
-              <div class="element-menu-options" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onclick={(event) => {
-                    event.currentTarget.closest('details')?.removeAttribute('open')
-                    showElementPlot(element.name)
-                  }}
-                >
-                  Plot
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onclick={(event) => openTransformForm(element.name, 'reflector', event)}
-                >
-                  Transform
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={removingElement !== null}
-                  onclick={(event) => removeElement(element.name, 'reflector', event)}
-                >
-                  {removingElement === `reflector:${element.name}` ? 'Removing…' : 'Remove'}
-                </button>
-              </div>
-            </details>
-          </div>
-        {:else}
-          <p class="empty-elements">No reflectors yet</p>
-        {/each}
-      </div>
-    </section>
-
-    <section class="accordion">
-      <button
-        class="accordion-trigger"
-        aria-expanded={framesOpen}
-        aria-controls="raytrace-frame-elements"
-        onclick={() => (framesOpen = !framesOpen)}
-      >
-        <svg
-          class:collapsed={!framesOpen}
-          class="chevron"
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden="true"
-        >
-          <path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.5" />
-        </svg>
-        <span class="accordion-label">Raytrace Frames</span>
-        <span class="item-count">{frameElements.length}</span>
-      </button>
-
-      <div
-        id="raytrace-frame-elements"
-        class="accordion-content"
-        role="list"
-        hidden={!framesOpen}
-      >
-        {#each frameElements as element (element.name)}
-          <div class="element-widget frame-widget" role="listitem">
-            <span class="element-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" fill="none">
-                <path d="M3 12h18M12 3v18M5.5 5.5l13 13m0-13-13 13" stroke="currentColor" stroke-width="1.35" />
-                <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.35" />
-              </svg>
-            </span>
-            <span class="element-details">
-              <span class="element-name">{element.name}</span>
-              <span class="element-type">{element.type}</span>
-            </span>
-            <details class="element-menu">
-              <summary aria-label={`Actions for ${element.name}`}>
-                <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-                  <circle cx="3" cy="8" r="1.2" />
-                  <circle cx="8" cy="8" r="1.2" />
-                  <circle cx="13" cy="8" r="1.2" />
-                </svg>
-              </summary>
-              <div class="element-menu-options" role="menu">
-                <button
-                  type="button"
-                  role="menuitem"
-                  onclick={(event) => {
-                    event.currentTarget.closest('details')?.removeAttribute('open')
-                    showFramePlot(element.name)
-                  }}
-                >
-                  Plot
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onclick={(event) => openTransformForm(element.name, 'frame', event)}
-                >
-                  Transform
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={removingElement !== null}
-                  onclick={(event) => removeElement(element.name, 'frame', event)}
-                >
-                  {removingElement === `frame:${element.name}` ? 'Removing…' : 'Remove'}
-                </button>
-              </div>
-            </details>
-          </div>
-        {:else}
-          <p class="empty-elements">No raytrace frames yet</p>
-        {/each}
-      </div>
-    </section>
-  </aside>
+  <ElementSidebar
+    groups={groups}
+    reflectorElements={reflectorElements}
+    frameElements={frameElements}
+    selectableReflectors={selectableReflectors}
+    selectedGroupName={selectedGroupName}
+    groupSelectionActive={groupSelectionActive}
+    selectedGroupMembers={selectedGroupMembers}
+    newGroupName={newGroupName}
+    groupError={groupError}
+    creatingGroup={creatingGroup}
+    removalError={removalError}
+    removalDialogOpen={removalDialogTarget !== null}
+    removingElement={removingElement}
+    reflectorsOpen={reflectorsOpen}
+    framesOpen={framesOpen}
+    onSelectGroup={selectGroup}
+    onToggleGroupSelection={toggleGroupSelection}
+    onNewGroupNameChange={(name) => (newGroupName = name)}
+    onToggleGroupMember={toggleGroupMember}
+    onCreateGroup={createGroup}
+    onCancelGroupSelection={cancelGroupSelection}
+    onToggleReflectors={() => (reflectorsOpen = !reflectorsOpen)}
+    onToggleFrames={() => (framesOpen = !framesOpen)}
+    onOpenAddForm={openAddForm}
+    onOpenSnapshotForm={openSnapshotForm}
+    onOpenTransformForm={openTransformForm}
+    onOpenGroupRemoval={openGroupRemoval}
+    onRemoveElement={removeElement}
+    onShowElementPlot={showElementPlot}
+    onOpenFramePlotForm={openFramePlotForm}
+  />
 
   {#if formOpen}
     <aside class="form-pane" aria-label={`Add ${formTitle}`}>
@@ -1290,9 +1711,14 @@
   {/if}
 
   {#if transformTarget}
-    <aside class="form-pane" aria-label={`Transform ${transformTarget.name}`}>
+    <aside
+      class="form-pane"
+      aria-label={`Transform ${transformTarget.category} ${transformTarget.name}`}
+    >
       <div class="form-pane-header">
-        <h2>Transform {transformTarget.name}</h2>
+        <h2>
+          Transform {transformTarget.category} {transformTarget.name}
+        </h2>
         <button
           class="icon-button"
           type="button"
@@ -1372,6 +1798,142 @@
           </button>
           <button class="add-element-button" type="submit" disabled={transforming}>
             {transforming ? 'Applying…' : 'Apply'}
+          </button>
+        </div>
+      </form>
+    </aside>
+  {/if}
+
+  {#if snapshotTarget}
+    <aside
+      class="form-pane"
+      aria-label={`Snapshot ${snapshotTarget.category} ${snapshotTarget.name}`}
+    >
+      <div class="form-pane-header">
+        <h2>
+          Snapshot {snapshotTarget.category} {snapshotTarget.name}
+        </h2>
+        <button
+          class="icon-button"
+          type="button"
+          aria-label="Close snapshot form"
+          onclick={closeSnapshotForm}
+        >
+          ×
+        </button>
+      </div>
+
+      <form bind:this={snapshotFormElement} onsubmit={applySnapshot}>
+        <div class="form-body">
+          <label class="form-field">
+            <span>Action</span>
+            <select bind:value={snapshotAction}>
+              <option value="take">Take snapshot</option>
+              <option value="revert" disabled={!snapshotNames.length}>Revert to snapshot</option>
+              <option value="delete" disabled={!snapshotNames.length}>Delete snapshot</option>
+            </select>
+          </label>
+
+          {#if snapshotAction === 'take'}
+            <label class="form-field">
+              <span>Snapshot name</span>
+              <input
+                type="text"
+                name="snapshot_name"
+                bind:value={snapshotName}
+                maxlength="128"
+                pattern="[A-Za-z0-9_\-]+"
+                title="Use only letters, numbers, underscores, and hyphens."
+                required
+              />
+            </label>
+            <p class="form-hint">Taking a snapshot with an existing name replaces it.</p>
+          {:else}
+            <label class="form-field">
+              <span>Saved snapshot</span>
+              <select name="snapshot_name" required disabled={!snapshotNames.length}>
+                {#each snapshotNames as savedSnapshot (savedSnapshot)}
+                  <option value={savedSnapshot}>{savedSnapshot}</option>
+                {/each}
+              </select>
+            </label>
+            {#if !snapshotNames.length}
+              <p class="form-hint">Take a snapshot first to enable this action.</p>
+            {/if}
+          {/if}
+        </div>
+
+        {#if snapshotError}
+          <p class="form-error" role="alert">{snapshotError}</p>
+        {/if}
+
+        <div class="form-actions">
+          <button class="secondary-button" type="button" onclick={closeSnapshotForm}>
+            Cancel
+          </button>
+          <button
+            class="add-element-button"
+            type="submit"
+            disabled={snapshotting || (snapshotAction !== 'take' && !snapshotNames.length)}
+          >
+            {snapshotting
+              ? 'Working…'
+              : snapshotAction === 'take'
+                ? 'Take snapshot'
+                : snapshotAction === 'revert'
+                  ? 'Revert'
+                  : 'Delete'}
+          </button>
+        </div>
+      </form>
+    </aside>
+  {/if}
+
+  {#if focusFinderOpen}
+    <aside class="form-pane" aria-label="Focus finder">
+      <div class="form-pane-header">
+        <h2>Focus finder</h2>
+        <button
+          class="icon-button"
+          type="button"
+          aria-label="Close focus finder"
+          onclick={closeFocusFinder}
+        >
+          ×
+        </button>
+      </div>
+
+      <form bind:this={focusFinderFormElement} onsubmit={findFrameFocus}>
+        <div class="form-body">
+          <label class="form-field">
+            <span>Name of frame</span>
+            <select name="frame" required disabled={!focusFinderFrames.length}>
+              {#each focusFinderFrames as frame (frame.name)}
+                <option value={frame.name}>{frame.name}</option>
+              {/each}
+            </select>
+          </label>
+          {#if !focusFinderFrames.length}
+            <p class="form-hint">
+              Propagate a frame onto a reflector first, then select the generated raytrace frame.
+            </p>
+          {/if}
+        </div>
+
+        {#if focusFinderError}
+          <p class="form-error" role="alert">{focusFinderError}</p>
+        {/if}
+
+        <div class="form-actions">
+          <button class="secondary-button" type="button" onclick={closeFocusFinder}>
+            Cancel
+          </button>
+          <button
+            class="add-element-button"
+            type="submit"
+            disabled={findingFocus || !focusFinderFrames.length}
+          >
+            {findingFocus ? 'Finding focus…' : 'Find focus'}
           </button>
         </div>
       </form>
@@ -1494,6 +2056,258 @@
     {/if}
   </main>
   </div>
+
+  {#if framePlotName}
+    <div class="system-dialog-backdrop">
+      <div
+        class="system-dialog"
+        role="dialog"
+        tabindex="-1"
+        aria-modal="true"
+        aria-labelledby="frame-plot-title"
+        aria-describedby="frame-plot-description"
+      >
+        <header class="system-dialog-header">
+          <div>
+            <h2 id="frame-plot-title">Plot frame {framePlotName}</h2>
+            <p id="frame-plot-description">
+              Choose the horizontal and vertical axes for the frame projection.
+            </p>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Close frame plot options"
+            onclick={closeFramePlotForm}
+          >
+            ×
+          </button>
+        </header>
+
+        <form onsubmit={submitFramePlot}>
+          <fieldset class="form-field">
+            <legend>Abscissa (horizontal axis)</legend>
+            <div class="radio-options">
+              {#each frameAxes as axis}
+                <label>
+                  <input
+                    type="radio"
+                    name="frame-abscissa"
+                    value={axis}
+                    bind:group={framePlotAbscissa}
+                  />
+                  {axis.toUpperCase()}
+                </label>
+              {/each}
+            </div>
+          </fieldset>
+          <fieldset class="form-field">
+            <legend>Ordinate (vertical axis)</legend>
+            <div class="radio-options">
+              {#each frameAxes as axis}
+                <label>
+                  <input
+                    type="radio"
+                    name="frame-ordinate"
+                    value={axis}
+                    bind:group={framePlotOrdinate}
+                  />
+                  {axis.toUpperCase()}
+                </label>
+              {/each}
+            </div>
+          </fieldset>
+          {#if framePlotError}
+            <p class="form-error system-dialog-error" role="alert">{framePlotError}</p>
+          {/if}
+          <div class="system-dialog-actions">
+            <button class="secondary-button" type="button" onclick={closeFramePlotForm}>
+              Cancel
+            </button>
+            <button class="add-element-button" type="submit">Plot frame</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  {/if}
+
+  {#if rayPlotSelectionOpen}
+    <RayPlotSelectionDialog
+      frames={propagatedFrames}
+      selectedFrames={selectedRayFrames}
+      error={rayPlotSelectionError}
+      onClose={closeRayPlotSelection}
+      onSetAllSelected={setAllRayFramesSelected}
+      onSetFrameSelected={setRayFrameSelected}
+      onSubmit={submitRayPlotSelection}
+    />
+  {/if}
+
+  {#if groupRemovalTarget}
+    <div class="system-dialog-backdrop">
+      <div
+        class="system-dialog group-removal-dialog"
+        role="alertdialog"
+        tabindex="-1"
+        aria-modal="true"
+        aria-labelledby="group-removal-title"
+        aria-describedby="group-removal-description"
+      >
+        <header class="system-dialog-header">
+          <div>
+            <h2 id="group-removal-title">Remove group?</h2>
+            <p id="group-removal-description">
+              “{groupRemovalTarget.name}” contains {groupRemovalTarget.members.length}
+              {groupRemovalTarget.members.length === 1 ? 'reflector' : 'reflectors'}.
+              Choose whether to keep its reflectors in the system.
+            </p>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Cancel group removal"
+            disabled={removingGroup}
+            onclick={closeGroupRemoval}
+          >
+            ×
+          </button>
+        </header>
+
+        <div class="group-removal-content">
+          {#if groupsSharingMembers.length}
+            <p class="group-removal-warning">
+              Removing the reflectors also removes them from these other groups, which may
+              leave those groups empty:
+            </p>
+            <ul class="group-sharing-list">
+              {#each groupsSharingMembers as sharing (sharing.member)}
+                <li><strong>{sharing.member}</strong>: {sharing.groups.join(', ')}</li>
+              {/each}
+            </ul>
+          {/if}
+          {#if groupRemovalError}
+            <p class="form-error system-dialog-error" role="alert">{groupRemovalError}</p>
+          {/if}
+          <div class="system-dialog-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              disabled={removingGroup}
+              onclick={closeGroupRemoval}
+            >
+              Cancel
+            </button>
+            <button
+              class="secondary-button"
+              type="button"
+              disabled={removingGroup}
+              onclick={() => confirmGroupRemoval(false)}
+            >
+              {removingGroup ? 'Removing…' : 'Remove group only'}
+            </button>
+            {#if groupRemovalTarget.members.length}
+              <button
+                class="danger-button"
+                type="button"
+                disabled={removingGroup}
+                onclick={() => confirmGroupRemoval(true)}
+              >
+                {removingGroup ? 'Removing…' : 'Remove group and reflectors'}
+              </button>
+            {/if}
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if removalDialogTarget}
+    <div class="system-dialog-backdrop">
+      <div
+        class="system-dialog removal-dialog"
+        role="alertdialog"
+        tabindex="-1"
+        aria-modal="true"
+        aria-labelledby="removal-dialog-title"
+        aria-describedby="removal-dialog-description"
+      >
+        <header class="system-dialog-header">
+          <div>
+            <h2 id="removal-dialog-title">Remove grouped reflector?</h2>
+            <p id="removal-dialog-description">
+              “{removalDialogTarget.name}” belongs to {removalDialogTarget.groups.length}
+              {removalDialogTarget.groups.length === 1 ? 'group' : 'groups'}. Review what
+              will happen before removing it.
+            </p>
+          </div>
+          <button
+            class="icon-button"
+            type="button"
+            aria-label="Cancel removal"
+            disabled={!!removingElement}
+            onclick={closeRemovalDialog}
+          >
+            ×
+          </button>
+        </header>
+
+        <form onsubmit={confirmGroupedRemoval}>
+          <ul class="group-impact-list">
+            {#each removalDialogTarget.groups as group (group.name)}
+              <li>
+                <strong>{group.name}</strong>
+                <span>
+                  {group.members.length === 1
+                    ? 'will be empty'
+                    : `${group.members.length - 1} other ${group.members.length === 2 ? 'member' : 'members'} will remain`}
+                </span>
+              </li>
+            {/each}
+          </ul>
+
+          {#if groupsThatWouldBeEmpty.length}
+            <fieldset class="remove-group-options">
+              <legend>
+                {groupsThatWouldBeEmpty.length === 1
+                  ? 'This group would be empty'
+                  : 'These groups would be empty'}
+              </legend>
+              <label>
+                <input type="radio" name="empty-group-action" value="keep" bind:group={emptyGroupAction} />
+                Keep {groupsThatWouldBeEmpty.length === 1 ? 'the empty group' : 'the empty groups'}
+              </label>
+              <label>
+                <input type="radio" name="empty-group-action" value="delete" bind:group={emptyGroupAction} />
+                Delete {groupsThatWouldBeEmpty.length === 1 ? 'the empty group' : 'the empty groups'}
+              </label>
+            </fieldset>
+          {/if}
+
+          {#if removalError}
+            <p class="form-error system-dialog-error" role="alert">{removalError}</p>
+          {/if}
+
+          <div class="system-dialog-actions">
+            <button
+              class="secondary-button"
+              type="button"
+              disabled={!!removingElement}
+              onclick={closeRemovalDialog}
+            >
+              Cancel
+            </button>
+            <button class="add-element-button" type="submit" disabled={!!removingElement}>
+              {removingElement
+                ? 'Removing…'
+                : emptyGroupAction === 'delete' && groupsThatWouldBeEmpty.length
+                  ? 'Remove and delete empty groups'
+                  : 'Remove reflector'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  {/if}
 
   {#if systemDialog}
     <div class="system-dialog-backdrop">

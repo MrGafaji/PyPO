@@ -9,7 +9,7 @@ import math
 import re
 
 import numpy as np
-from PyPO.Enums import Modes
+from PyPO.Enums import Modes, Projections
 
 
 # Resource limits apply to generated surface grids and raytrace frames.
@@ -144,11 +144,11 @@ def make_transformation_dict(payload):
 
     name = payload.get("name")
     if not isinstance(name, str) or not name or len(name) > 256:
-        raise InvalidElementData("Provide a valid reflector or frame name.")
+        raise InvalidElementData("Provide a valid reflector, frame, or group name.")
 
     category = payload.get("category")
-    if category not in ("reflector", "frame"):
-        raise InvalidElementData("Select a reflector or frame.")
+    if category not in ("reflector", "frame", "group"):
+        raise InvalidElementData("Select a reflector, frame, or group.")
 
     operation = payload.get("operation")
     if operation not in ("translation", "rotation"):
@@ -182,7 +182,109 @@ def make_removal_dict(payload):
     if category not in ("reflector", "frame"):
         raise InvalidElementData("Select a reflector or frame.")
 
-    return {"name": _element_name(payload), "category": category}
+    delete_empty_groups = payload.get("delete_empty_groups", [])
+    if not isinstance(delete_empty_groups, list):
+        raise InvalidElementData("delete_empty_groups must be a list.")
+    normalized_groups = [
+        _element_name({"name": group_name}) for group_name in delete_empty_groups
+    ]
+    if len(set(normalized_groups)) != len(normalized_groups):
+        raise InvalidElementData("An empty group can only be selected once.")
+    if category != "reflector" and normalized_groups:
+        raise InvalidElementData("Only reflector removal can delete empty groups.")
+
+    return {
+        "name": _element_name(payload),
+        "category": category,
+        "delete_empty_groups": normalized_groups,
+    }
+
+
+def make_group_dict(payload):
+    """Validate a group name and its selected reflector members."""
+    if not isinstance(payload, dict):
+        raise InvalidElementData("Expected a JSON object.")
+
+    name = _element_name(payload)
+    members = payload.get("members")
+    if not isinstance(members, list) or not members:
+        raise InvalidElementData("Select at least one reflector for the group.")
+    if any(
+        not isinstance(member, str)
+        or not re.fullmatch(r"[A-Za-z0-9_]{1,128}", member.strip())
+        for member in members
+    ):
+        raise InvalidElementData(
+            "Group members must be reflector names containing only letters, "
+            "numbers, and underscores."
+        )
+
+    normalized_members = [member.strip() for member in members]
+    if len(set(normalized_members)) != len(normalized_members):
+        raise InvalidElementData("A reflector can only be selected once.")
+
+    return {"name": name, "members": normalized_members}
+
+
+def make_group_removal_dict(payload):
+    """Validate a group-removal request."""
+    if not isinstance(payload, dict):
+        raise InvalidElementData("Expected a JSON object.")
+
+    remove_members = payload.get("remove_members", False)
+    if not isinstance(remove_members, bool):
+        raise InvalidElementData("remove_members must be true or false.")
+
+    return {
+        "name": _element_name(payload),
+        "remove_members": remove_members,
+    }
+
+
+def make_snapshot_dict(payload):
+    """Validate a snapshot operation for a reflector, frame, or group."""
+    if not isinstance(payload, dict):
+        raise InvalidElementData("Expected a JSON object.")
+
+    category = payload.get("category")
+    if category not in ("reflector", "frame", "group"):
+        raise InvalidElementData("Select a reflector, frame, or group.")
+
+    action = payload.get("action")
+    if action not in ("take", "revert", "delete"):
+        raise InvalidElementData("Select whether to take, revert, or delete a snapshot.")
+
+    snapshot_name = payload.get("snapshot_name")
+    if (
+        not isinstance(snapshot_name, str)
+        or len(snapshot_name.strip()) > 128
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", snapshot_name.strip())
+    ):
+        raise InvalidElementData(
+            "Snapshot name must contain only letters, numbers, underscores, and hyphens."
+        )
+
+    return {
+        "name": _element_name(payload),
+        "category": category,
+        "action": action,
+        "snapshot_name": snapshot_name.strip(),
+    }
+
+
+def make_frame_plot_dict(payload):
+    """Validate a frame plot target and its two-axis projection."""
+    if not isinstance(payload, dict):
+        raise InvalidElementData("Expected a JSON object.")
+
+    project = payload.get("project", "xy")
+    if not isinstance(project, str) or project not in Projections.__members__:
+        raise InvalidElementData("Select a valid pair of frame plot axes.")
+
+    return {
+        "name": _element_name(payload),
+        "project": Projections[project],
+    }
 
 
 def make_raytrace_dict(payload):
@@ -222,6 +324,22 @@ def make_raytrace_dict(payload):
         "t0": initial_guess,
         "device": device,
     }
+
+
+def make_focus_finder_dict(payload):
+    """Validate the selected raytrace frame for focus finding."""
+    if not isinstance(payload, dict):
+        raise InvalidElementData("Expected a JSON object.")
+
+    frame_name = payload.get("frame")
+    if (
+        not isinstance(frame_name, str)
+        or not frame_name.strip()
+        or len(frame_name) > 256
+    ):
+        raise InvalidElementData("Select a valid raytrace frame.")
+
+    return {"frame": frame_name.strip()}
 
 
 def make_reflector_dict(payload):

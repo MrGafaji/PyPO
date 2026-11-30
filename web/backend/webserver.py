@@ -1,8 +1,8 @@
 """Serve the local Svelte workspace and expose PyPO operations over JSON.
 
-The browser UI is static build output under ``web/dist``. This module owns the
-live PyPO ``System`` and translates form requests into calls on that object;
-Matplotlib's separate WebAgg server hosts interactive figures.
+The browser UI is static build output under ``web/frontend/dist``. This module
+owns the live PyPO ``System`` and translates form requests into calls on that
+object; Matplotlib's separate WebAgg server hosts interactive figures.
 """
 
 import json
@@ -27,22 +27,46 @@ from matplotlib.backends.backend_webagg import WebAggApplication
 from PyPO.Enums import Objects
 from PyPO.System import System
 from tornado.ioloop import IOLoop
-from web_validation import (
-    ELEMENT_TYPES,
-    InvalidElementData,
-    make_frame_dict,
-    make_plane_dict,
-    make_raytrace_dict,
-    make_reflector_dict,
-    make_removal_dict,
-    make_transformation_dict,
-    parse_scalar,
-    validate_system_name,
-)
+if __package__:
+    from .web_validation import (
+        ELEMENT_TYPES,
+        InvalidElementData,
+        make_focus_finder_dict,
+        make_frame_plot_dict,
+        make_frame_dict,
+        make_group_dict,
+        make_group_removal_dict,
+        make_plane_dict,
+        make_raytrace_dict,
+        make_reflector_dict,
+        make_removal_dict,
+        make_snapshot_dict,
+        make_transformation_dict,
+        parse_scalar,
+        validate_system_name,
+    )
+else:
+    from web_validation import (
+        ELEMENT_TYPES,
+        InvalidElementData,
+        make_focus_finder_dict,
+        make_frame_plot_dict,
+        make_frame_dict,
+        make_group_dict,
+        make_group_removal_dict,
+        make_plane_dict,
+        make_raytrace_dict,
+        make_reflector_dict,
+        make_removal_dict,
+        make_snapshot_dict,
+        make_transformation_dict,
+        parse_scalar,
+        validate_system_name,
+    )
 
 
-ROOT_DIR = Path(__file__).resolve().parent
-BUILD_DIR = ROOT_DIR / "web" / "dist"
+ROOT_DIR = Path(__file__).resolve().parents[2]
+BUILD_DIR = ROOT_DIR / "web" / "frontend" / "dist"
 SYSTEMS_DIR = ROOT_DIR / "save" / "systems"
 # The API mutates one live system; the WebAgg instance displays one active figure.
 SYSTEM = System(verbose=False, override=False)
@@ -60,6 +84,8 @@ WEBAGG_STARTUP_ERROR = None
 WEBAGG_THREAD = None
 # PyPO frames do not retain their UI label, so keep it alongside the System.
 FRAME_TYPES = {}
+# Retain each propagated frame's input so system plots can draw complete ray paths.
+FRAME_SOURCES = {}
 
 
 def _run_webagg_server():
@@ -140,6 +166,7 @@ def get_elements():
             "type": type_names.get(item.get("type"), "Reflector"),
             "category": "reflector",
             "raytrace_target": item.get("gmode") != 2,
+            "snapshots": list(item.get("snapshots", {})),
         }
         for name, item in SYSTEM.system.items()
     ]
@@ -148,80 +175,89 @@ def get_elements():
             "name": name,
             "type": FRAME_TYPES.get(name, "Frame"),
             "category": "frame",
+            "snapshots": list(frame.snapshots),
         }
-        for name in SYSTEM.frames
+        for name, frame in SYSTEM.frames.items()
     ]
     return reflectors + frames
+
+
+def resolve_raytrace_plot_frames(selected_frames):
+    source_frames = [
+        name
+        for name in SYSTEM.frames
+        if FRAME_TYPES.get(name) in ("Tube", "Gaussian")
+    ]
+    plot_frames = set()
+    for selected_name in selected_frames:
+        plot_frames.add(selected_name)
+        parent_name = FRAME_SOURCES.get(selected_name)
+        if parent_name in SYSTEM.frames:
+            plot_frames.add(parent_name)
+        elif len(source_frames) == 1:
+            # Older saved systems have no source metadata; use their sole source.
+            plot_frames.add(source_frames[0])
+        elif len(source_frames) > 1 or len(selected_frames) == 1:
+            return None
+    return [name for name in SYSTEM.frames if name in plot_frames]
+
+
+def get_groups():
+    """Return saved group names and the reflectors in each group."""
+    return [
+        {
+            "name": name,
+            "members": list(group["members"]),
+            "snapshots": list(group.get("snapshots", {})),
+        }
+        for name, group in SYSTEM.groups.items()
+    ]
 
 
 def initialize_demo_elements():
     """Seed an empty system for the standalone app; imports stay side-effect-free.
 
-    These small, reproducible examples make the workspace useful on first
-    launch. The main guard calls this function, while tests/importers can start
-    with an empty system.
+    The tutorial reflector and raytrace frame provide a ready-to-run starting
+    point for GUI Tutorial 1. The main guard calls this function, while
+    tests/importers can start with an empty system.
     """
     if SYSTEM.system or SYSTEM.frames:
         return
 
-    plane = make_plane_dict(
-        {
-            "name": "demo_plane",
-            "gmode": "xy",
-            "gridsize": [51, 51],
-            "lims_x": [-30, 30],
-            "lims_y": [-30, 30],
-        }
-    )
-    # Place the plane away from the origin to make its 3D plot easy to see.
-    plane["pos"] = np.array([0.0, 0.0, 100.0])
-    SYSTEM.addPlane(plane)
-
+    FRAME_SOURCES.clear()
     _, parabola = make_reflector_dict(
         {
             "type": "Parabola",
-            "name": "demo_parabola",
+            "name": "primary",
             "pmode": "focus",
-            "focus_1": [0.0, 0.0, 50.0],
+            "focus_1": [0.0, 0.0, 3500.0],
             "vertex": [0.0, 0.0, 0.0],
-            "gmode": "xy",
-            "gridsize": [51, 51],
-            "lims_x": [-30.0, 30.0],
-            "lims_y": [-30.0, 30.0],
+            "gmode": "uv",
+            "gridsize": [801, 801],
+            "lims_u": [0.0, 5000.0],
+            "lims_v": [0.0, 360.0],
+            "gcenter": [0.0, 0.0],
+            "ecc_uv": 0.0,
+            "rot_uv": 0.0,
         }
     )
     SYSTEM.addParabola(parabola)
 
     tube = make_frame_dict(
         {
-            "name": "demo_tube",
-            "nRays": 8,
-            "nRing": 3,
-            "angx0": 3.0,
-            "angy0": 3.0,
-            "x0": 25.0,
-            "y0": 25.0,
+            "name": "start",
+            "nRays": 10,
+            "nRing": 10,
+            "angx0": 0.0,
+            "angy0": 0.0,
+            "x0": 4000.0,
+            "y0": 4000.0,
         },
         "tube",
     )
     SYSTEM.createTubeFrame(tube)
-    # PyPO's frame objects do not encode which UI creation form made them.
-    FRAME_TYPES[next(reversed(SYSTEM.frames))] = "Tube"
-
-    gaussian = make_frame_dict(
-        {
-            "name": "demo_gaussian",
-            "nRays": 64,
-            "n": 1.0,
-            "lam": 0.1,
-            "x0": 10.0,
-            "y0": 10.0,
-            "seed": 17,
-        },
-        "gaussian",
-    )
-    SYSTEM.createGRTFrame(gaussian)
-    FRAME_TYPES[next(reversed(SYSTEM.frames))] = "Gaussian"
+    SYSTEM.translateGrids("start", np.array([0.0, 0.0, 3000.0]), obj=Objects.FRAME)
+    FRAME_TYPES["start"] = "Tube"
 
 
 class PyPOWebHandler(SimpleHTTPRequestHandler):
@@ -254,6 +290,12 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
             self._send_json(200, content)
             return
 
+        if path == "/api/groups":
+            with PLOT_LOCK:
+                content = json.dumps({"groups": get_groups()}).encode("utf-8")
+            self._send_json(200, content)
+            return
+
         if path == "/api/systems":
             # The save-file list and active name are also shared server state.
             with PLOT_LOCK:
@@ -270,7 +312,7 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
             # Report a missing frontend build clearly instead of serving a 404.
             self.send_error(
                 503,
-                "Svelte app not built. Run `npm --prefix web run build` first.",
+                "Svelte app not built. Run `npm --prefix web/frontend run build` first.",
             )
             return
 
@@ -283,15 +325,19 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
         that touch the shared system or active figure run under ``PLOT_LOCK``;
         this avoids reading partially updated state while plotting or saving.
         """
-        global CURRENT_FIGURE, CURRENT_SYSTEM_NAME, FRAME_TYPES, SYSTEM
+        global CURRENT_FIGURE, CURRENT_SYSTEM_NAME, FRAME_SOURCES, FRAME_TYPES, SYSTEM
 
         path = urlsplit(self.path).path
         # Reject unsupported endpoints before reading or parsing their bodies.
         if path not in (
             "/api/elements",
+            "/api/groups",
+            "/api/groups/remove",
+            "/api/snapshots",
             "/api/elements/plot",
             "/api/elements/remove",
             "/api/elements/transform",
+            "/api/analysis/focus",
             "/api/raytrace",
             "/api/frames/plot",
             "/api/system/plot",
@@ -323,13 +369,197 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
             # below validates the specific fields required by its operation.
             payload = json.loads(self.rfile.read(content_length))
 
+            if path == "/api/groups":
+                group_request = make_group_dict(payload)
+                name = group_request["name"]
+                members = group_request["members"]
+                with PLOT_LOCK:
+                    unknown_members = [
+                        member for member in members if member not in SYSTEM.system
+                    ]
+                    if unknown_members:
+                        self._send_json_error(
+                            404,
+                            f"Unknown reflector: {unknown_members[0]}",
+                        )
+                        return
+                    far_field_members = [
+                        member
+                        for member in members
+                        if SYSTEM.system[member].get("gmode") == 2
+                    ]
+                    if far_field_members:
+                        self._send_json_error(
+                            400,
+                            "Far-field reflectors cannot be added to a group.",
+                        )
+                        return
+
+                    previous_groups = set(SYSTEM.groups)
+                    try:
+                        SYSTEM.groupElements(name, *members)
+                    except Exception as error:
+                        for added_name in set(SYSTEM.groups) - previous_groups:
+                            del SYSTEM.groups[added_name]
+                        self.log_error("PyPO failed to create group %s: %s", name, error)
+                        self._send_json_error(
+                            400,
+                            str(error) or "PyPO could not create the group.",
+                        )
+                        return
+
+                    created_groups = set(SYSTEM.groups) - previous_groups
+                    if not created_groups:
+                        self._send_json_error(500, "PyPO did not create the requested group.")
+                        return
+                    created_name = next(iter(created_groups))
+                    content = json.dumps(
+                        {"groups": get_groups(), "created": created_name}
+                    ).encode("utf-8")
+                self._send_json(201, content)
+                return
+
+            if path == "/api/groups/remove":
+                group_removal = make_group_removal_dict(payload)
+                name = group_removal["name"]
+                remove_members = group_removal["remove_members"]
+                with PLOT_LOCK:
+                    if name not in SYSTEM.groups:
+                        self._send_json_error(404, f"Unknown group: {name}")
+                        return
+
+                    members = list(SYSTEM.groups[name]["members"])
+                    unknown_members = [
+                        member for member in members if member not in SYSTEM.system
+                    ]
+                    if unknown_members:
+                        self._send_json_error(
+                            400,
+                            f"Group {name} contains an unknown reflector: "
+                            f"{unknown_members[0]}",
+                        )
+                        return
+
+                    try:
+                        SYSTEM.removeGroup(name)
+                        if remove_members:
+                            for member in members:
+                                SYSTEM.removeElement(member)
+                    except Exception as error:
+                        self.log_error("PyPO failed to remove group %s: %s", name, error)
+                        self._send_json_error(
+                            400,
+                            str(error) or "Could not remove the group.",
+                        )
+                        return
+
+                    if CURRENT_FIGURE is not None:
+                        plt.close(CURRENT_FIGURE)
+                        CURRENT_FIGURE = None
+                    content = json.dumps(
+                        {
+                            "elements": get_elements(),
+                            "groups": get_groups(),
+                            "removed_members": members if remove_members else [],
+                        }
+                    ).encode("utf-8")
+                self._send_json(200, content)
+                return
+
+            if path == "/api/snapshots":
+                snapshot_request = make_snapshot_dict(payload)
+                name = snapshot_request["name"]
+                category = snapshot_request["category"]
+                action = snapshot_request["action"]
+                snapshot_name = snapshot_request["snapshot_name"]
+                with PLOT_LOCK:
+                    object_dict = {
+                        "reflector": SYSTEM.system,
+                        "frame": SYSTEM.frames,
+                        "group": SYSTEM.groups,
+                    }[category]
+                    if name not in object_dict:
+                        self._send_json_error(404, f"Unknown {category}: {name}")
+                        return
+                    snapshots = (
+                        object_dict[name].get("snapshots", {})
+                        if category != "frame"
+                        else object_dict[name].snapshots
+                    )
+                    if action != "take" and snapshot_name not in snapshots:
+                        self._send_json_error(
+                            404,
+                            f"Unknown snapshot {snapshot_name} for {category} {name}.",
+                        )
+                        return
+                    try:
+                        object_type = {
+                            "reflector": Objects.ELEMENT,
+                            "frame": Objects.FRAME,
+                            "group": Objects.GROUP,
+                        }[category]
+                        if action == "take":
+                            SYSTEM.snapObj(name, snapshot_name, obj=object_type)
+                        elif action == "revert":
+                            SYSTEM.revertToSnap(name, snapshot_name, obj=object_type)
+                        else:
+                            SYSTEM.deleteSnap(name, snapshot_name, obj=object_type)
+                    except Exception as error:
+                        self.log_error(
+                            "PyPO failed to %s snapshot %s for %s %s: %s",
+                            action,
+                            snapshot_name,
+                            category,
+                            name,
+                            error,
+                        )
+                        self._send_json_error(
+                            400,
+                            str(error) or f"Could not {action} the snapshot.",
+                        )
+                        return
+
+                    if action == "revert" and CURRENT_FIGURE is not None:
+                        # Reverted geometry no longer matches an existing plot.
+                        plt.close(CURRENT_FIGURE)
+                        CURRENT_FIGURE = None
+                    content = json.dumps(
+                        {"elements": get_elements(), "groups": get_groups()}
+                    ).encode("utf-8")
+                self._send_json(200, content)
+                return
+
             # Plot requests replace the one active figure and return its WebAgg URL.
             if path in ("/api/elements/plot", "/api/frames/plot", "/api/system/plot"):
                 if not isinstance(payload, dict):
                     raise InvalidElementData("Expected a JSON object.")
                 is_system_plot = path == "/api/system/plot"
                 is_frame_plot = path == "/api/frames/plot"
-                name = "the system" if is_system_plot else payload.get("name")
+                include_rays = payload.get("include_rays", False) if is_system_plot else False
+                if not isinstance(include_rays, bool):
+                    raise InvalidElementData("include_rays must be a boolean.")
+                has_ray_frame_selection = is_system_plot and "ray_frames" in payload
+                requested_ray_frames = (
+                    payload.get("ray_frames") if has_ray_frame_selection else None
+                )
+                if has_ray_frame_selection:
+                    if not isinstance(requested_ray_frames, list) or any(
+                        not isinstance(frame_name, str) or not frame_name
+                        for frame_name in requested_ray_frames
+                    ):
+                        raise InvalidElementData(
+                            "ray_frames must be a list of non-empty frame names."
+                        )
+                    if len(set(requested_ray_frames)) != len(requested_ray_frames):
+                        raise InvalidElementData("ray_frames cannot contain duplicates.")
+                frame_plot = make_frame_plot_dict(payload) if is_frame_plot else None
+                name = (
+                    "the system"
+                    if is_system_plot
+                    else frame_plot["name"]
+                    if frame_plot is not None
+                    else payload.get("name")
+                )
                 if not isinstance(name, str) or not name:
                     object_name = "frame" if is_frame_plot else "reflector"
                     raise InvalidElementData(f"Provide a {object_name} name.")
@@ -352,6 +582,45 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                             "Add at least one reflector before plotting the system.",
                         )
                         return
+                    available_raytrace_frames = [
+                        frame_name
+                        for frame_name in SYSTEM.frames
+                        if FRAME_TYPES.get(frame_name) == "Raytrace"
+                    ]
+                    if has_ray_frame_selection:
+                        raytrace_frames = requested_ray_frames
+                    elif is_system_plot and include_rays:
+                        raytrace_frames = available_raytrace_frames
+                    else:
+                        raytrace_frames = []
+                    unknown_ray_frames = [
+                        frame_name
+                        for frame_name in raytrace_frames
+                        if frame_name not in available_raytrace_frames
+                    ]
+                    if unknown_ray_frames:
+                        self._send_json_error(
+                            400,
+                            "Only propagated raytrace frames can be included in the system plot.",
+                        )
+                        return
+                    plot_ray_frames = (
+                        resolve_raytrace_plot_frames(raytrace_frames)
+                        if raytrace_frames
+                        else []
+                    )
+                    if plot_ray_frames is None:
+                        self._send_json_error(
+                            400,
+                            "Could not determine the input frame for the selected propagation.",
+                        )
+                        return
+                    if include_rays and not raytrace_frames and not has_ray_frame_selection:
+                        self._send_json_error(
+                            400,
+                            "There are no propagated raytrace frames to include.",
+                        )
+                        return
                     if not is_system_plot and name not in (
                         SYSTEM.frames if is_frame_plot else SYSTEM.system
                     ):
@@ -364,9 +633,20 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                         # The reflector/system helpers return (figure, axes), but
                         # the raytrace-frame helper returns only its figure.
                         if is_system_plot:
-                            CURRENT_FIGURE, _ = SYSTEM.plotSystem(show=False, ret=True)
+                            if plot_ray_frames:
+                                CURRENT_FIGURE, _ = SYSTEM.plotSystem(
+                                    show=False,
+                                    ret=True,
+                                    RTframes=plot_ray_frames,
+                                )
+                            else:
+                                CURRENT_FIGURE, _ = SYSTEM.plotSystem(show=False, ret=True)
                         elif is_frame_plot:
-                            CURRENT_FIGURE = SYSTEM.plotRTframe(name, ret=True)
+                            CURRENT_FIGURE = SYSTEM.plotRTframe(
+                                name,
+                                project=frame_plot["project"],
+                                ret=True,
+                            )
                         else:
                             CURRENT_FIGURE, _ = SYSTEM.plot3D(name, show=False, ret=True)
                         figure_size = plot_size / CURRENT_FIGURE.dpi
@@ -396,7 +676,11 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                 category = transformation["category"]
                 with PLOT_LOCK:
                     # A category decides both the storage dictionary and PyPO enum.
-                    object_dict = SYSTEM.system if category == "reflector" else SYSTEM.frames
+                    object_dict = {
+                        "reflector": SYSTEM.system,
+                        "frame": SYSTEM.frames,
+                        "group": SYSTEM.groups,
+                    }[category]
                     if name not in object_dict:
                         self._send_json_error(
                             404,
@@ -404,7 +688,11 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                         )
                         return
                     try:
-                        object_type = Objects.ELEMENT if category == "reflector" else Objects.FRAME
+                        object_type = {
+                            "reflector": Objects.ELEMENT,
+                            "frame": Objects.FRAME,
+                            "group": Objects.GROUP,
+                        }[category]
                         if transformation["operation"] == "translation":
                             # Translation has no pivot; rotation uses the form's pivot.
                             SYSTEM.translateGrids(
@@ -437,22 +725,113 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                 self._send_json(200, content)
                 return
 
+            if path == "/api/analysis/focus":
+                focus_request = make_focus_finder_dict(payload)
+                frame_name = focus_request["frame"]
+                focus_plane_name = f"focal_plane_{frame_name}"
+                focus_frame_name = f"focus_{frame_name}"
+                with PLOT_LOCK:
+                    if frame_name not in SYSTEM.frames:
+                        self._send_json_error(404, f"Unknown raytrace frame: {frame_name}")
+                        return
+                    if FRAME_TYPES.get(frame_name) in ("Tube", "Gaussian", "Focus"):
+                        self._send_json_error(
+                            400,
+                            "Focus finding requires a propagated raytrace frame. "
+                            "Propagate the frame onto a reflector first.",
+                        )
+                        return
+                    if (
+                        focus_plane_name in SYSTEM.system
+                        or focus_frame_name in SYSTEM.frames
+                    ):
+                        self._send_json_error(
+                            409,
+                            f"Focus results already exist for frame {frame_name}.",
+                        )
+                        return
+
+                    previous_elements = set(SYSTEM.system)
+                    previous_frames = set(SYSTEM.frames)
+                    try:
+                        focus_position = SYSTEM.findRTfocus(frame_name)
+                        if (
+                            focus_plane_name not in SYSTEM.system
+                            or focus_frame_name not in SYSTEM.frames
+                        ):
+                            raise RuntimeError(
+                                "PyPO did not create the expected focus plane and frame."
+                            )
+                    except Exception as error:
+                        for added_name in set(SYSTEM.system) - previous_elements:
+                            SYSTEM.removeElement(added_name)
+                        for added_name in set(SYSTEM.frames) - previous_frames:
+                            SYSTEM.removeFrame(added_name)
+                            FRAME_TYPES.pop(added_name, None)
+                            FRAME_SOURCES.pop(added_name, None)
+                        self.log_error(
+                            "PyPO failed to find focus for frame %s: %s",
+                            frame_name,
+                            error,
+                        )
+                        self._send_json_error(
+                            400,
+                            str(error) or "Could not find the frame's focus.",
+                        )
+                        return
+
+                    FRAME_TYPES[focus_frame_name] = "Focus"
+                    FRAME_SOURCES[focus_frame_name] = frame_name
+                    if CURRENT_FIGURE is not None:
+                        plt.close(CURRENT_FIGURE)
+                        CURRENT_FIGURE = None
+                    content = json.dumps(
+                        {
+                            "elements": get_elements(),
+                            "focus_plane": focus_plane_name,
+                            "focus_frame": focus_frame_name,
+                            "position": np.asarray(focus_position).tolist(),
+                        }
+                    ).encode("utf-8")
+                self._send_json(200, content)
+                return
+
             if path == "/api/elements/remove":
                 removal = make_removal_dict(payload)
                 name = removal["name"]
                 category = removal["category"]
+                delete_empty_groups = set(removal["delete_empty_groups"])
                 with PLOT_LOCK:
                     object_dict = SYSTEM.system if category == "reflector" else SYSTEM.frames
                     if name not in object_dict:
                         self._send_json_error(404, f"Unknown {category}: {name}")
                         return
+                    groups_becoming_empty = {
+                        group_name
+                        for group_name, group in SYSTEM.groups.items()
+                        if category == "reflector"
+                        and group["members"] == [name]
+                    }
+                    if not delete_empty_groups.issubset(groups_becoming_empty):
+                        self._send_json_error(
+                            400,
+                            "Only groups that become empty when removing this reflector "
+                            "can be deleted.",
+                        )
+                        return
                     try:
                         if category == "reflector":
                             # PyPO also removes the reflector from any groups.
                             SYSTEM.removeElement(name)
+                            for group_name in delete_empty_groups:
+                                SYSTEM.removeGroup(group_name)
                         else:
                             SYSTEM.removeFrame(name)
                             FRAME_TYPES.pop(name, None)
+                            FRAME_SOURCES.pop(name, None)
+                            for child_name, source_name in list(FRAME_SOURCES.items()):
+                                if source_name == name:
+                                    FRAME_SOURCES.pop(child_name, None)
                     except Exception as error:
                         self.log_error("PyPO failed to remove %s %s: %s", category, name, error)
                         self._send_json_error(
@@ -501,6 +880,7 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                         for added_name in set(SYSTEM.frames) - previous_frames:
                             del SYSTEM.frames[added_name]
                             FRAME_TYPES.pop(added_name, None)
+                            FRAME_SOURCES.pop(added_name, None)
                         self.log_error(
                             "PyPO ray tracing failed from %s to %s: %s",
                             input_name,
@@ -514,6 +894,7 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                         return
 
                     FRAME_TYPES[output_name] = "Raytrace"
+                    FRAME_SOURCES[output_name] = input_name
                     content = json.dumps(
                         {"elements": get_elements(), "output": output_name}
                     ).encode("utf-8")
@@ -548,7 +929,12 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                             SYSTEM.saveSystem(system_name)
                             metadata_path = SYSTEMS_DIR / f"{system_name}.json"
                             metadata_path.write_text(
-                                json.dumps({"frame_types": FRAME_TYPES}),
+                                json.dumps(
+                                    {
+                                        "frame_types": FRAME_TYPES,
+                                        "frame_sources": FRAME_SOURCES,
+                                    }
+                                ),
                                 encoding="utf-8",
                             )
                         except Exception as error:
@@ -615,14 +1001,26 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                                 for name, kind in frame_types.items()
                             ):
                                 raise InvalidElementData("Saved frame metadata is invalid.")
-                            FRAME_TYPES = {
+                            candidate_frame_types = {
                                 name: kind
                                 for name, kind in frame_types.items()
                                 if name in candidate.frames
                             }
+                            frame_sources = metadata.get("frame_sources", {})
+                            if not isinstance(frame_sources, dict) or any(
+                                not isinstance(name, str) or not isinstance(source, str)
+                                for name, source in frame_sources.items()
+                            ):
+                                raise InvalidElementData("Saved frame source metadata is invalid.")
+                            candidate_frame_sources = {
+                                name: source
+                                for name, source in frame_sources.items()
+                                if name in candidate.frames and source in candidate.frames
+                            }
                         else:
                             # Systems saved outside this app have no sidecar labels.
-                            FRAME_TYPES = {}
+                            candidate_frame_types = {}
+                            candidate_frame_sources = {}
                     except Exception as error:
                         self.log_error("Could not load PyPO system %s: %s", system_name, error)
                         self._send_json_error(
@@ -636,6 +1034,8 @@ class PyPOWebHandler(SimpleHTTPRequestHandler):
                         CURRENT_FIGURE = None
                     # Swap only after every validation and metadata read succeeded.
                     SYSTEM = candidate
+                    FRAME_TYPES = candidate_frame_types
+                    FRAME_SOURCES = candidate_frame_sources
                     CURRENT_SYSTEM_NAME = system_name
                     content = json.dumps(
                         {
@@ -727,7 +1127,10 @@ if __name__ == "__main__":
     # Initialize demo state only for the standalone server, never on import.
     address = ("127.0.0.1", 8000)
     if not (BUILD_DIR / "index.html").is_file():
-        print("Svelte build not found; run `npm --prefix web run build` to serve the app.")
+        print(
+            "Svelte build not found; run `npm --prefix web/frontend run build` "
+            "to serve the app."
+        )
     initialize_demo_elements()
     # WebAgg must be listening before the API can return figure URLs.
     WEBAGG_PORT = start_webagg_server()
