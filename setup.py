@@ -21,7 +21,7 @@ class build_ext(build_ext_orig):
 
     def build_cmake(self, ext):
         cwd = pathlib.Path().absolute()
-
+initialize_demo_elements
         build_temp = pathlib.Path(self.build_temp)
         build_temp.mkdir(parents=True, exist_ok=True)
         extdir = pathlib.Path(self.get_ext_fullpath(ext.name))
@@ -57,6 +57,9 @@ extras_require = {
         "coverage",
         "pip-tools",
         "jupyter",
+        ],
+    "web": [
+        "tornado",
         ],
 }
 
